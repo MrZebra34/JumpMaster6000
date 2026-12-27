@@ -3,7 +3,7 @@ local addonName, addon = ...
 local events = CreateFrame("Frame")
 local db, character, refresh
 local airtime, showAirtime
-local airtimeStarted, hideAirtimeAt
+local airtimeStarted, hideAirtimeAt, airtimeRejumpAt, uncertainAirtime
 local characterJumps, accountJumps, sessionJumps = 0, 0, 0
 local sessionStarted, sessionSaved, lastJump, idleResumeAt, wasCreditPaused
 local characterSessions
@@ -12,9 +12,9 @@ local nextSignal = 1
 local signalFile = "Interface\\AddOns\\" .. addonName .. "\\Media\\Signal.ogg"
 local warningSound = "Interface\\AddOns\\" .. addonName .. "\\Media\\Signal2.ogg"
 local pauseSound = "Interface\\AddOns\\" .. addonName .. "\\Media\\Signal3.ogg"
-local wasAirborne, wasWet, groundedSince
+local wasAirborne, wasWet, wasSubmerged, groundedSince
 local jumpRequested
-local jumpHeld, jumpInputAt, waterJumpAt, waterContactAt
+local jumpHeld, jumpInputAt, waterJumpAt, waterContactAt, waterWalkingJumpAt
 local takeoffWindow, surfaceExitWindow = 0.25, 0.30
 local stableGroundTime = 0.05
 local spotRadius, spotLimit = 0.7, 10
@@ -29,28 +29,27 @@ local spamWindow, spamWarning, spamLimit = 11, 22, 30
 local pauseDurations, escalationWindow = {60, 300, 300, 600}, 600
 local spamTakeoffs, spamWarnedAt = {}, nil
 local waterBudget = {capacity = 1.7, perSecond = 1.3}
-local jumpDataVersion = 1
-local airtimeThreshold, airtimeHold = 1.5, 3
+local airtimeThreshold, airtimeHold, airtimeRejumpMin = 1.5, 3, 0.25
 
 local function JumpsPerHour(jumps, seconds)
     return seconds >= 1 and math.floor(jumps * 3600 / seconds + 0.5) or 0
 end
 
-local function CreditPaused(now)
+local function IdleTime(now)
     local paused = not not (db.creditPausedUntil and GetServerTime() < db.creditPausedUntil)
     if wasCreditPaused and not paused then
         idleResumeAt = now - math.max(0, GetServerTime() - (db.creditPausedUntil or GetServerTime()))
+        nextSignal = 1
     end
     wasCreditPaused = paused
-    return paused
+    local since = math.max(lastJump or sessionStarted, idleResumeAt or sessionStarted)
+    return paused and 0 or math.max(0, math.floor(now - since)), paused
 end
 
 local function ReadStats()
     local now = GetTime()
     local pace = JumpsPerHour(sessionJumps, now - sessionStarted)
-    local paused = CreditPaused(now)
-    local idleSince = math.max(lastJump or sessionStarted, idleResumeAt or sessionStarted)
-    return characterJumps, accountJumps, sessionJumps, pace, paused and 0 or math.max(0, math.floor(now - idleSince)), not not paused
+    return characterJumps, accountJumps, sessionJumps, pace, IdleTime(now)
 end
 
 local function ReadCharacterPace()
@@ -73,7 +72,17 @@ local function CanTrackMovement(landing)
 end
 
 local function IsWet()
-    return IsSwimming() or IsSubmerged()
+    local submerged = IsSubmerged()
+    return submerged or IsSwimming(), submerged
+end
+
+local function HasPlayerAura(spellID)
+    local getAura = C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID
+    if not getAura then
+        return false
+    end
+    local aura = getAura(spellID)
+    return not (issecretvalue and issecretvalue(aura)) and aura ~= nil
 end
 
 local function ReadableNumber(value)
@@ -86,15 +95,36 @@ end
 
 local function ResetAirtime()
     if airtimeStarted or hideAirtimeAt then
-        airtimeStarted, hideAirtimeAt = nil, nil
+        airtimeStarted, hideAirtimeAt, airtimeRejumpAt, uncertainAirtime = nil, nil, nil, nil
         showAirtime()
     end
 end
 
+local function NoteAirtimeJump(now)
+    -- shortcut: use two short spans as evidence of missed landings until a native landing signal exists.
+    local elapsed = now - (airtimeRejumpAt or airtimeStarted)
+    if elapsed < airtimeRejumpMin or elapsed > airtimeThreshold then
+        return
+    end
+    if airtimeRejumpAt and not uncertainAirtime then
+        uncertainAirtime = true
+        showAirtime()
+    end
+    airtimeRejumpAt = now
+end
+
 local function UpdateAirtime(now, airborne)
+    -- Keep the original start if the fall continues long enough after the last suspected hop.
+    if uncertainAirtime then
+        if now - airtimeRejumpAt <= airtimeThreshold then
+            if not airborne then ResetAirtime() end
+            return
+        end
+        uncertainAirtime = nil
+    end
     local duration = now - airtimeStarted
     if not airborne then
-        airtimeStarted = nil
+        airtimeStarted, airtimeRejumpAt = nil, nil
     end
     if duration <= airtimeThreshold then
         return
@@ -201,6 +231,7 @@ local function RecordTakeoff(now, fromWater)
         if GetServerTime() < db.creditPausedUntil then
             return
         end
+        IdleTime(now)
         db.creditPausedUntil = nil
     end
     if not fromWater and DetectSpam(now) then
@@ -226,9 +257,12 @@ local function RecordTakeoff(now, fromWater)
     refresh()
 end
 
-local function TrackWater(now, wet, airborne, movementAllowed)
+local function TrackWater(now, wet, submerged, airborne, movementAllowed)
     if not movementAllowed or (waterJumpAt and now - waterJumpAt > surfaceExitWindow) then
         waterJumpAt = nil
+    end
+    if not movementAllowed or submerged or (waterWalkingJumpAt and now - waterWalkingJumpAt > surfaceExitWindow) then
+        waterWalkingJumpAt = nil
     end
 
     if wet then
@@ -242,12 +276,15 @@ local function TrackWater(now, wet, airborne, movementAllowed)
             end
         end
     elseif airborne and waterJumpAt then
-        waterJumpAt, jumpInputAt = nil, nil
+        local waterWalkingTakeoff = waterWalkingJumpAt ~= nil
+        waterJumpAt, jumpInputAt, waterWalkingJumpAt = nil, nil, nil
         RecordTakeoff(now, true)
+        return waterWalkingTakeoff
     elseif not airborne and waterContactAt
         and now >= math.max(waterContactAt, groundedSince or 0) + stableGroundTime then
         -- A dry falling sample can be another water hop. Re-arm Air Time on dry ground.
-        waterContactAt, waterJumpAt, jumpInputAt = nil, nil, nil
+        waterContactAt, waterJumpAt, jumpInputAt, waterWalkingJumpAt = nil, nil, nil, nil
+        wasSubmerged = nil
     end
 end
 
@@ -255,9 +292,11 @@ local function CheckMovement(now)
     local airborne = not not IsFalling()
     local tookOff = airborne and not wasAirborne
     local landed = wasAirborne and not airborne
-    local wet = IsWet()
+    local wet, submerged = IsWet()
     local leftWaterOnGround = wasWet and not wet and not airborne
     wasAirborne, wasWet = airborne, wet
+    -- Keep the last wet origin through brief dry ground flicker.
+    if wet then wasSubmerged = submerged end
     if not (wet or waterContactAt or landed or tookOff or jumpRequested or airtimeStarted or hideAirtimeAt) then
         return
     end
@@ -266,13 +305,20 @@ local function CheckMovement(now)
     if landed or leftWaterOnGround then
         groundedSince = now
     end
-    TrackWater(now, wet, airborne, movementAllowed)
-    TrackAirtime(now, airborne, tookOff, movementAllowed and not waterContactAt)
+    local waterWalkingTakeoff = TrackWater(now, wet, submerged, airborne, movementAllowed)
+    -- A grounded press can follow a wet sample before the dry ground gate reopens.
+    local withinWindow = jumpRequested and now - jumpRequested <= takeoffWindow
+    local walkingFromGround = withinWindow and waterWalkingJumpAt
+    local airtimeTakeoff = waterWalkingTakeoff or (tookOff and not wet and (not waterContactAt or walkingFromGround))
+    if hideAirtimeAt and (waterWalkingTakeoff ~= nil or (tookOff and withinWindow)) then
+        ResetAirtime()
+    end
+    -- Finish the dry span on the first wet sample, even if the falling flag is still set.
+    TrackAirtime(now, airborne and not wet, airtimeTakeoff, movementAllowed)
 
     if not jumpRequested then
         return
     end
-    local withinWindow = now - jumpRequested <= takeoffWindow
     if not airborne and withinWindow then
         return
     end
@@ -280,16 +326,15 @@ local function CheckMovement(now)
 
     -- shortcut: a simultaneous ledge fall can resemble takeoff. Use a native jump event if one becomes available.
     if withinWindow and tookOff and movementAllowed and not wet then
-        jumpInputAt = nil
+        jumpInputAt, waterWalkingJumpAt = nil, nil
         RecordTakeoff(now)
     end
 end
 
 local function OnUpdate()
     local now = GetTime()
-    CreditPaused(now)
     CheckMovement(now)
-    local idle = now - (lastJump or sessionStarted)
+    local idle = IdleTime(now)
     local delay = signalTimes[nextSignal]
     if delay and idle >= delay then
         repeat
@@ -302,27 +347,33 @@ end
 
 hooksecurefunc("JumpOrAscendStart", function()
     -- The native action may have left the water before this post-hook runs.
-    local fromWater = wasWet or IsWet()
+    local wet, submerged = IsWet()
+    local fromWater = wasWet or wet
+    local fromUnderwater = wasSubmerged or submerged
     local now = GetTime()
     if wasAirborne ~= nil and fromWater then
         waterContactAt = now
     end
     if wasAirborne then
-        if not IsFalling() then
+        if wet or not IsFalling() then
             CheckMovement(now)
         elseif airtimeStarted then
-            -- shortcut: discard a possible missed landing until the client exposes a reliable landing signal.
-            ResetAirtime()
+            NoteAirtimeJump(now)
         end
     end
     if wasAirborne ~= nil and CanTrackMovement() then
         jumpHeld, jumpInputAt = true, now
-        if fromWater then
-            waterJumpAt, jumpRequested = now, nil
-        elseif not wasAirborne then
-            waterJumpAt = nil
-            jumpRequested = jumpRequested or now
-            if IsFalling() then
+        if fromWater or not wasAirborne then
+            -- Capture eligibility at input, even if the first wet sample comes just afterwards.
+            local walking = not fromUnderwater and (HasPlayerAura(546) or HasPlayerAura(11319))
+            waterWalkingJumpAt = walking and now or nil
+            if fromWater then
+                waterJumpAt, jumpRequested = now, nil
+            else
+                waterJumpAt = nil
+                jumpRequested = jumpRequested or now
+            end
+            if not wet and IsFalling() then
                 CheckMovement(now)
             end
         end
@@ -351,9 +402,9 @@ events:SetScript("OnEvent", function(self, event)
     end
 
     if event == "PLAYER_LEAVING_WORLD" then
-        wasAirborne, wasWet, groundedSince = nil, nil, nil
+        wasAirborne, wasWet, wasSubmerged, groundedSince = nil, nil, nil, nil
         jumpRequested = nil
-        jumpHeld, jumpInputAt, waterJumpAt, waterContactAt = nil, nil, nil, nil
+        jumpHeld, jumpInputAt, waterJumpAt, waterContactAt, waterWalkingJumpAt = nil, nil, nil, nil, nil
         spotX, spotY, spotMap, spotJumps = nil, nil, nil, 0
         if showAirtime then
             ResetAirtime()
@@ -370,9 +421,9 @@ events:SetScript("OnEvent", function(self, event)
 
         db = type(JumpMaster6000DB) == "table" and JumpMaster6000DB or {}
         JumpMaster6000DB = db
-        if type(db.jumpDataVersion) ~= "number" or db.jumpDataVersion < jumpDataVersion then
-            db.jumps = {}
-            db.jumpDataVersion = jumpDataVersion
+        -- Older releases clear jump totals without this marker.
+        if type(db.jumpDataVersion) ~= "number" or db.jumpDataVersion < 1 then
+            db.jumpDataVersion = 1
         end
         db.jumps = type(db.jumps) == "table" and db.jumps or {}
         db.names = type(db.names) == "table" and db.names or {}
@@ -383,7 +434,6 @@ events:SetScript("OnEvent", function(self, event)
         characterSessions.seconds = SavedDuration(characterSessions.seconds)
         characterSessions.history = type(characterSessions.history) == "table" and characterSessions.history or {}
         db.sessions[character] = characterSessions
-        db.jumpCreditPausedAt, db.jumpCreditPausedUntil = nil, nil
         -- Keep an active pause across reloads, but never longer than one pause from now.
         local pausedUntil = tonumber(db.creditPausedUntil)
         db.creditPausedUntil = pausedUntil and math.min(pausedUntil, GetServerTime() + pauseDurations[#pauseDurations]) or nil
@@ -403,11 +453,13 @@ events:SetScript("OnEvent", function(self, event)
         airtime.total = SavedDuration(airtime.total)
         db.airtime[character] = airtime
         sessionStarted = GetTime()
-        CreditPaused(sessionStarted)
+        IdleTime(sessionStarted)
         refresh = addon.CreatePanel(db, ReadStats, characterSessions.history, ReadCharacterPace, airtime)
         showAirtime = addon.CreateAirtimeBar(db, airtime)
     end
 
-    wasAirborne, wasWet, groundedSince = not not IsFalling(), IsWet(), nil
+    wasAirborne, groundedSince = not not IsFalling(), nil
+    wasWet, wasSubmerged = IsWet()
+    waterContactAt = wasWet and GetTime() or nil
     self:SetScript("OnUpdate", OnUpdate)
 end)

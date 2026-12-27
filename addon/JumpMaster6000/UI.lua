@@ -1,19 +1,12 @@
 local addonName, addon = ...
 local fullWidth, fullHeight = 268, 186
-local compactWidth, compactHeight = 188, 106
-local compactRightInset, compactBottomInset = 42, 8
+local compactRightInset, compactBottomInset = 22, 8
+local columnGap, rowGap = 10, 3
 local lightPanes = {
     ["Paladin-Holy"] = { side = true, footer = true },
     ["Paladin-Retribution"] = { side = true },
     ["Priest-Holy"] = { side = true, footer = true },
 }
-
-local function ExpansionOffset(left, top)
-    -- Align inward growth to the compact stats, inside the control gutter and bottom padding.
-    local x = left + compactWidth / 2 > 0 and compactWidth - compactRightInset - fullWidth or 0
-    local y = top - compactHeight / 2 < 0 and fullHeight - compactHeight + compactBottomInset or 0
-    return x, y
-end
 
 local function FormatDuration(seconds)
     local hours = math.floor(seconds / 3600)
@@ -203,6 +196,14 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
     end
     panel:SetMouseClickEnabled(true)
     panel:SetScript("OnMouseUp", OnThemeMouseUp)
+
+    local compactWidth, compactHeight
+    local function ExpansionOffset(left, top)
+        -- A large font can make the minimal panel wider or taller than the artwork.
+        local x = left + compactWidth / 2 > 0 and math.min(0, compactWidth - compactRightInset - fullWidth) or 0
+        local y = top - compactHeight / 2 < 0 and math.max(0, fullHeight - compactHeight + compactBottomInset) or 0
+        return x, y
+    end
 
     local offsetX, offsetY = 0, 0
     local function AnchorAtSavedPosition()
@@ -428,35 +429,65 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
     compact:SetAllPoints()
 
     local compactClose = TextButton(compact, "x")
-    compactClose:SetPoint("TOPRIGHT", -20, 0)
+    compactClose:SetPoint("TOPRIGHT", 0, 0)
     compactClose:SetScript("OnClick", Close)
     compactClose:SetScript("OnMouseUp", OnThemeMouseUp)
 
-    local compactValues, compactColors = {}, {}
-    local previousLabel
+    local compactLabels, compactValues, compactColors = {}, {}, {}
     local tooltips = { [2] = AccountTooltip, [3] = SessionTooltip, [4] = PaceTooltip }
     for index, name in ipairs({
         "Character jumps", "Account jumps", "Session jumps", "Jumps per hour", "Since last jump",
         "Total Air Time", "Longest Air Time",
     }) do
         local label = compact:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        label:SetText(name)
-        if previousLabel then
-            label:SetPoint("TOPLEFT", previousLabel, "BOTTOMLEFT", 0, -3)
-        else
-            label:SetPoint("TOPLEFT", 4, -4)
-        end
         local value = compact:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        value:SetPoint("TOPRIGHT", label, "TOPLEFT", compactWidth - compactRightInset - 4, 0)
+        label:SetText(name)
+        if index == 1 then
+            label:SetPoint("TOPLEFT", 4, -4)
+            value:SetPoint("TOPRIGHT", -compactRightInset, -4)
+        else
+            label:SetPoint("TOPLEFT", compactLabels[index - 1], "BOTTOMLEFT", 0, -rowGap)
+            value:SetPoint("TOPRIGHT", compactValues[index - 1], "BOTTOMRIGHT", 0, -rowGap)
+        end
+        compactLabels[index] = label
         compactValues[index] = value
         compactColors[#compactColors + 1] = {label, label:GetTextColor()}
         compactColors[#compactColors + 1] = {value, value:GetTextColor()}
-        previousLabel = label
 
         if tooltips[index] then
             local target = CreateTooltipTarget(compact, tooltips[index])
             target:SetPoint("TOPLEFT", label, "TOPLEFT")
             target:SetPoint("BOTTOMRIGHT", value, "BOTTOMRIGHT")
+        end
+    end
+
+    local _, defaultSize = compactLabels[1]:GetFont()
+    local function ApplyCompactFont()
+        local size = db.minimalFontSize
+        if type(size) ~= "number" or size < 7 or size > 22 or size % 1 ~= 0 then
+            size = nil
+        end
+        db.minimalFontSize = size
+        for _, entry in ipairs(compactColors) do
+            entry[1]:SetFontHeight(size or defaultSize)
+        end
+        local lineHeight = compactLabels[1]:GetStringHeight()
+        compactHeight = math.ceil(4 + #compactLabels * (lineHeight + rowGap) - rowGap + compactBottomInset)
+        header:SetHeight(4 + lineHeight)
+    end
+
+    local function UpdateCompact(...)
+        local widest = 0
+        for i, value in ipairs(compactValues) do
+            local text = select(i, ...)
+            if value:GetText() ~= text then
+                value:SetText(text)
+            end
+            widest = math.max(widest, compactLabels[i]:GetStringWidth() + value:GetStringWidth())
+        end
+        compactWidth = 4 + math.ceil(widest) + columnGap + compactRightInset
+        if db.minimal and (panel:GetWidth() ~= compactWidth or panel:GetHeight() ~= compactHeight) then
+            panel:SetSize(compactWidth, compactHeight)
         end
     end
 
@@ -470,7 +501,8 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
     toggle:SetScript("OnMouseUp", OnThemeMouseUp)
 
     local function Refresh()
-        if panel:IsVisible() then
+        -- A saved full panel also needs the minimal dimensions for its initial anchor.
+        if panel:IsVisible() or not compactWidth then
             local characterJumps, accountJumps, sessionJumps, jumpsPerHour, seconds, isPaused = readStats()
             if paused ~= isPaused then
                 paused = isPaused
@@ -485,15 +517,11 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
             local sessionText = BreakUpLargeNumbers(sessionJumps)
             local paceText = BreakUpLargeNumbers(jumpsPerHour)
             local idleText = FormatDuration(seconds)
-            if db.minimal then
-                compactValues[1]:SetText(characterText)
-                compactValues[2]:SetText(accountText)
-                compactValues[3]:SetText(sessionText)
-                compactValues[4]:SetText(paceText)
-                compactValues[5]:SetText(idleText)
-                compactValues[6]:SetText(FormatAirtime(airtime.total))
-                compactValues[7]:SetText(FormatAirtime(airtime.longest))
-            else
+            if db.minimal or not compactWidth then
+                UpdateCompact(characterText, accountText, sessionText, paceText, idleText,
+                    FormatAirtime(airtime.total), FormatAirtime(airtime.longest))
+            end
+            if not db.minimal then
                 FitText(character, characterText, 128)
                 FitText(account, accountText, 89)
                 FitText(session, sessionText, 89)
@@ -511,11 +539,12 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
         local minimal = not not db.minimal
         header:ClearAllPoints()
         toggle:ClearAllPoints()
+        if minimal or not compactWidth then
+            ApplyCompactFont()
+        end
         if minimal then
-            panel:SetSize(compactWidth, compactHeight)
             header:SetPoint("TOPLEFT", 0, 0)
-            header:SetPoint("TOPRIGHT", -40, 0)
-            header:SetHeight(18)
+            header:SetPoint("TOPRIGHT", -compactRightInset, 0)
             toggle:SetPoint("TOP", compactClose, "BOTTOM", 0, 0)
         else
             panel:SetSize(fullWidth, fullHeight)
@@ -527,8 +556,8 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
         full:SetShown(not minimal)
         compact:SetShown(minimal)
         toggle:SetText(minimal and "+" or "-")
-        AnchorAtSavedPosition()
         Refresh()
+        AnchorAtSavedPosition()
     end
 
     toggle:SetScript("OnClick", function()
@@ -563,8 +592,23 @@ function addon.CreatePanel(db, readStats, history, readCharacterPace, airtime)
         preview = theme
         ApplyTheme()
     end
+    local function IsSizeSelected(size)
+        return db.minimalFontSize == size
+    end
+    local function SelectSize(size)
+        db.minimalFontSize = size
+        if db.minimal then
+            ApplyMode()
+        end
+    end
     OpenThemeMenu = function(owner)
         MenuUtil.CreateContextMenu(owner or UIParent, function(_, root)
+            local sizes = root:CreateButton("Minimal font size")
+            sizes:CreateRadio("Default", IsSizeSelected, SelectSize)
+            for size = 7, 22 do
+                sizes:CreateRadio(tostring(size), IsSizeSelected, SelectSize, size)
+            end
+            root:CreateDivider()
             root:CreateTitle("JumpMaster6000 Themes")
             root:CreateRadio("Automatic (follow talents)", IsThemeSelected, SelectTheme)
             root:CreateRadio("Original Shadow Priest", IsThemeSelected, SelectTheme, addon.ThemeTextures.original)
